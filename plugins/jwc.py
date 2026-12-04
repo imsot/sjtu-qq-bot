@@ -30,12 +30,13 @@ import logging
 import os
 import re
 import time
-from urllib.parse import urljoin
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 import aiohttp
 
 from bot import events
 from bot.router import Plugin
+from plugins.notice_guidance import article_paragraphs, message_groups, notice_guides, owner_notice_tags
 
 log = logging.getLogger("jwc")
 
@@ -366,10 +367,10 @@ class JwcPlugin(Plugin):
                      src["name"], pages, len(items))
         return items, None
 
-    async def _fetch(self, session, url):
+    async def _fetch(self, session, url, *, allow_redirects=True):
         """抓一个页面，返回 (html 文本, 错误描述)。"""
         try:
-            async with session.get(url) as resp:
+            async with session.get(url, allow_redirects=allow_redirects) as resp:
                 if resp.status != 200:
                     return None, f"http{resp.status}"
                 raw = await resp.read()
@@ -388,6 +389,20 @@ class JwcPlugin(Plugin):
             return None, f"network({e.__class__.__name__})"
         return raw.decode(enc, "replace"), None
 
+    async def _article_body(self, session, url: str) -> list[str]:
+        try:
+            target = urlsplit(url)
+            if target.scheme != "https" or target.netloc not in ("jwc.sjtu.edu.cn", "www.jwc.sjtu.edu.cn"):
+                return []
+            article_link = re.fullmatch(r"/info/\d+/\d+\.htm", target.path)
+            article_query = target.path == "/content.jsp" and parse_qs(target.query).get("wbnewsid")
+            if not (article_link or article_query):
+                return []
+            page, error = await self._fetch(session, url, allow_redirects=False)
+            return article_paragraphs(page) if page and not error else []
+        except (ValueError, LookupError, AssertionError):
+            return []
+
     # ---------- 首次运行 / 增量推送 ----------
     async def _first_run(self, found, sources, st, seen, errors) -> str:
         """首次运行只发一份最新通知当基线，不把历史几百条全推一遍。"""
@@ -404,7 +419,13 @@ class JwcPlugin(Plugin):
 
     async def _push_fresh(self, fresh, seen, limit) -> int:
         """推送未见过的条目。超过 limit 条则合并成一条汇总，避免刷屏。"""
+        owner = self.cfg.OWNER_QQ
+        if not owner or self.client.ws is None:
+            return 0
+        tags = owner_notice_tags(self.db, owner)
         if len(fresh) > limit:
+            if tags:
+                return await self._push_guided_bulk(fresh, seen, tags)
             if not await self._push(self._render_bulk(fresh)):
                 return 0
             for key, _, _ in fresh:
@@ -413,14 +434,40 @@ class JwcPlugin(Plugin):
             return len(fresh)
 
         sent = 0
-        for key, name, it in fresh:
-            if not await self._push(self._render_one(name, it)):
+        guides = await notice_guides([it for _, _, it in fresh], tags, self._article_body)
+        for (key, name, it), guide in zip(fresh, guides):
+            text = self._render_one(name, it, guide)
+            if not await self._push(self.router.build_message(text) if guide else text):
                 log.warning("第 %d 条推送失败，余下轮重试", sent + 1)
                 break
             seen.add(key)
             sent += 1
             await asyncio.sleep(SLEEP_BETWEEN_MSGS)
         return sent
+
+    async def _push_guided_bulk(self, fresh, seen, tags) -> int:
+        newest = list(reversed(fresh))
+        visible = newest[:BULK_MAX_LINES]
+        guides = await notice_guides([it for _, _, it in visible], tags, self._article_body)
+        blocks = [
+            "\n".join([f"· [{name}] {it['date'][5:]} {it['title'][:160]}", *guide, it["url"]])
+            for (_, name, it), guide in zip(visible, guides)
+        ]
+        sent = 0
+        heading = f"📢 教务处有一批新通知（{len(fresh)} 条）"
+        for group in message_groups(blocks):
+            end = sent + len(group)
+            lines = [heading, *group]
+            if end == len(visible) and len(newest) > len(visible):
+                lines.append(f"另有 {len(newest) - len(visible)} 条，完整列表见 {BASE}/xwtg/tztg.htm")
+            if not await self._push(self.router.build_message("\n\n".join(lines))):
+                return sent
+            seen.update(key for key, _, _ in visible[sent:end])
+            sent = end
+            if end < len(visible):
+                await asyncio.sleep(SLEEP_BETWEEN_MSGS)
+        seen.update(key for key, _, _ in newest[sent:])
+        return len(fresh)
 
     # ---------- 推送 ----------
     async def _push(self, text) -> bool:
@@ -482,7 +529,7 @@ class JwcPlugin(Plugin):
             s = s[:SUMMARY_LEN] + "…"
         return s
 
-    def _render_one(self, name, it) -> str:
+    def _render_one(self, name, it, guidance=()) -> str:
         lines = [
             f"📢 教务处新通知 · {name}",
             it["title"],
@@ -492,6 +539,7 @@ class JwcPlugin(Plugin):
         # 摘要就是正文开头，常常把标题又重复一遍，那就别占了
         if s and not s.startswith(it["title"][:10]):
             lines.append(f"摘要：{s}")
+        lines.extend(guidance)
         lines.append(f"链接：{it['url']}")
         return "\n".join(lines)
 

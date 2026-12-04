@@ -30,6 +30,7 @@ import aiohttp
 
 from bot import events
 from bot.router import Plugin
+from plugins.deadlines import Deadline, save_snapshot
 
 log = logging.getLogger("canvas")
 
@@ -240,6 +241,9 @@ class CanvasPlugin(Plugin):
                             f["_course"] = cid
                             files.append(f)
 
+        if watch["assignments"] or watch["grades"]:
+            save_snapshot(self.db, "canvas", self._deadline_items(names, assigns))
+
         st["last_ok"] = time.time()
         st.pop("last_error", None)
 
@@ -320,6 +324,21 @@ class CanvasPlugin(Plugin):
         return sent
 
     # ---------- 截止提醒(独立的时间驱动,不走增量去重) ----------
+    def _deadline_items(self, names, assigns) -> list[Deadline]:
+        items = []
+        now = datetime.now().astimezone()
+        for assignment in assigns:
+            due = _parse_iso(assignment.get("due_at"))
+            submission = assignment.get("submission") or {}
+            if (due is None or due < now or submission.get("excused")
+                    or submission.get("workflow_state") in ("submitted", "graded")):
+                continue
+            items.append(Deadline(
+                due.timestamp(), str(assignment.get("name") or "未命名作业"),
+                str(self._cname(names, assignment)), str(assignment.get("html_url") or ""),
+            ))
+        return items
+
     async def _check_deadlines(self, names, assigns, st, seen):
         dl = st.get("deadlines") or {}
         now = datetime.now().astimezone()

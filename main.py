@@ -16,12 +16,16 @@ from plugins.aihaoke import AihaokePlugin
 from plugins.bilibili import BilibiliPlugin
 from plugins.canvas import CanvasPlugin
 from plugins.chat import ChatPlugin
+from plugins.checklist import ChecklistPlugin
+from plugins.deadlines import DeadlinePlugin
 from plugins.fun import FunPlugin
 from plugins.help import HelpPlugin
 from plugins.jwc import JwcPlugin
 from plugins.macro import MacroPlugin
 from plugins.remind import RemindPlugin
 from plugins.sjtu_academic import SjtuAcademicPlugin
+from plugins.sjtu_education import SjtuEducationPlugin
+from plugins.sjtu_notice import SjtuNoticePlugin
 
 logging.basicConfig(
     level=logging.INFO,
@@ -40,7 +44,8 @@ def build_bot() -> OneBotClient:
     # 注册顺序：命令类插件在前，陪聊最后兜底
     for plugin in (RemindPlugin(), AdminPlugin(), FunPlugin(), MacroPlugin(),
                    BilibiliPlugin(), CanvasPlugin(), AihaokePlugin(),
-                   SjtuAcademicPlugin(), JwcPlugin(), HelpPlugin(), ChatPlugin()):
+                   SjtuAcademicPlugin(), JwcPlugin(), SjtuNoticePlugin(), DeadlinePlugin(),
+                   ChecklistPlugin(), SjtuEducationPlugin(), HelpPlugin(), ChatPlugin()):
         router.register(plugin)
     client.on_event = router.handle
     return client

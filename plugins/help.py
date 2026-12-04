@@ -17,6 +17,8 @@ TRIGGERS = ("#指令", "#指令大全", "#帮助", "#帮助大全", "#help")
 # 分组标题:插件类名 → 中文名。没登记的插件回退显示类名,仍会列出不会漏。
 GROUP_TITLES = {
     "RemindPlugin": "⏰ 定时提醒",
+    "DeadlinePlugin": "📅 截止清单",
+    "ChecklistPlugin": "☑️ 个人清单",
     "AdminPlugin": "🛡 群管理",
     "FunPlugin": "🎲 娱乐",
     "MacroPlugin": "📤 文件推送",
@@ -25,6 +27,8 @@ GROUP_TITLES = {
     "AihaokePlugin": "📚 知途好课",
     "SjtuAcademicPlugin": "🏫 二课",
     "JwcPlugin": "📋 教务处",
+    "SjtuEducationPlugin": "🎓 教学信息服务",
+    "SjtuNoticePlugin": "📢 交大官网通知",
     "ChatPlugin": "💬 陪聊",
     "HelpPlugin": "📖 帮助",
 }

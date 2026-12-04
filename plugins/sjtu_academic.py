@@ -50,6 +50,7 @@ from aiohttp import web
 
 from bot import events
 from bot.router import Plugin
+from plugins.deadlines import Deadline, SHANGHAI, save_snapshot
 
 log = logging.getLogger("sjtu_academic")
 
@@ -651,6 +652,9 @@ class SjtuAcademicPlugin(Plugin):
             if want_collected:
                 col_items, col_err = await self._fetch_collected(s, base)
 
+        if want_collected and col_err is None:
+            save_snapshot(self.db, "academic", self._deadline_items(col_items, base))
+
         now = datetime.now()
         st["last_ok"] = time.time()
         st.pop("last_error", None)
@@ -724,6 +728,24 @@ class SjtuAcademicPlugin(Plugin):
         return sent
 
     # ---------- 收藏活动：报名开始提醒 ----------
+    @staticmethod
+    def _deadline_items(activities, base) -> list[Deadline]:
+        items = []
+        now = datetime.now(SHANGHAI).replace(tzinfo=None)
+        for activity in activities:
+            activity_id = activity.get("activity_id") or activity.get("id")
+            if not activity_id:
+                continue
+            start, end = _range(activity.get("registration_time"))
+            title = str(activity.get("name") or "未命名活动")
+            url = f"{base}/activity/detail/{activity_id}"
+            for due, label in ((start, "报名开始"), (end, "报名截止")):
+                if due is not None and due >= now:
+                    items.append(Deadline(
+                        due.replace(tzinfo=SHANGHAI).timestamp(), title, label, url,
+                    ))
+        return items
+
     def _sync_collected(self, st, items, base) -> tuple:
         """把收藏列表同步成提醒计划,返回 (在盯数量, 新增或改期数量)。
 

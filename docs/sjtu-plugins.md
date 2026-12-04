@@ -1,16 +1,23 @@
 # 校园监控插件说明
 
-`plugins/` 下有四个只对**上海交通大学**有意义的插件。它们的认证方式各不相同，
-这也是它们最容易踩坑的地方。本文把差异和坑集中写出来。
-
-> 不是交大用户？直接删掉这四个 `.py` 和对应的 `.json` 即可，其余功能完全不受影响。
+校园插件的认证方式各不相同。需要凭证的功能可以按需配置，公开公告和培养计划可直接查询。
 
 | 插件 | 监控对象 | 认证方式 | 凭证寿命 |
 |---|---|---|---|
 | `jwc.py` | 教务处通知（7 个栏目） | **无需认证**（公开静态网页） | — |
+| `sjtu_notice.py` | 上海交大官网通知公告 | **无需认证**（公开静态网页） | — |
 | `canvas.py` | Canvas：公告/作业/课件/成绩 | Personal Access Token（或 `canvas_session` cookie） | 最长 120 天 |
 | `aihaoke.py` | 知途好课：课程任务 | HttpOnly cookie `haoke-token` 的值（JWT） | 约 1~2 周 |
 | `sjtu_academic.py` | 第二课堂：活动报名 | 非 HttpOnly cookie `IMPSA-Token`（JWT） | **恰好 24 小时** |
+| `sjtu_education.py` | 培养计划、个人课表 | 培养计划公开；个人课表使用 jAccount OAuth `lessons` 权限 | 依授权返回 |
+
+## 个人课表授权
+
+1. 通过[交我办](https://my.sjtu.edu.cn/)申请 jAccount 应用和 `lessons` 权限。当前本机授权脚本使用 `http://127.0.0.1:37220/callback`，登记前请确认校方接受该回调地址。[申请说明](https://developer.sjtu.edu.cn/api/overview.html)
+2. 在本机 `.env` 设置 `SJTU_OAUTH_CLIENT_ID` 和 `SJTU_OAUTH_CLIENT_SECRET`，运行 `python authorize_sjtu.py` 并打开脚本输出的链接。如果装有[油猴脚本](../sjtu-qqbot-lessons.user.js)，也可以在教学信息服务网的油猴菜单发起授权。
+3. 用 jAccount 同意授权后，本机保存令牌，机器人所有者可以私聊 `#课表` 或 `#今日课表`。如果已有官方签发的个人 `lessons` 访问令牌，可填入本机 `SJTU_LESSONS_ACCESS_TOKEN`。
+
+应用密钥和令牌仅存放在本机。正式接入需使用获批的应用完成实际授权。
 
 ## 共同的反直觉之处
 

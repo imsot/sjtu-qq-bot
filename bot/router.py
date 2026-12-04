@@ -39,6 +39,10 @@ class Plugin:
     async def on_notice(self, ev: events.NoticeEvent) -> bool:
         return False
 
+    def log_redaction(self, text: str) -> str | None:
+        """返回只用于日志的消息标签。"""
+        return None
+
 
 class Router:
     def __init__(self, client, db, cfg):
@@ -81,10 +85,13 @@ class Router:
     # ---------- 工具 ----------
     def _log_text(self, text: str) -> str:
         """日志里的消息正文：凭证类命令只留前缀，其余截断到 40 字符。"""
+        command = text.lstrip()
         for p in self.plugins:
             for pre in getattr(p, "redact_prefixes", ()):
-                if text.startswith(pre):
+                if command.startswith(pre):
                     return f"{pre} <正文已隐去>"
+            if redaction := p.log_redaction(command):
+                return redaction
         return text[:40]
 
     def is_owner(self, qq) -> bool:

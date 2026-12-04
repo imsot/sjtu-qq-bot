@@ -54,6 +54,7 @@ from aiohttp import web
 
 from bot import events
 from bot.router import Plugin
+from plugins.deadlines import Deadline, SHANGHAI, save_snapshot
 
 log = logging.getLogger("aihaoke")
 
@@ -395,6 +396,10 @@ class AihaokePlugin(Plugin):
         self._last_tasks = list(tasks)
         self._last_names = dict(names)
 
+        if len(failed) < len(class_ids):
+            save_snapshot(self.db, "aihaoke", self._deadline_items(names, tasks),
+                          partial=bool(failed or missing))
+
         st["last_ok"] = time.time()
         st.pop("last_error", None)
 
@@ -450,6 +455,22 @@ class AihaokePlugin(Plugin):
         return sent
 
     # ---------- 截止提醒 ----------
+    def _deadline_items(self, names, tasks) -> list[Deadline]:
+        items = []
+        now = datetime.now(SHANGHAI).replace(tzinfo=None)
+        for task in tasks:
+            if task.get("requireFlag") != 1 or task.get("doneFlag") == 1:
+                continue
+            due = _parse_dt(task.get("endTime"))
+            if not _has_deadline(due) or due < now:
+                continue
+            items.append(Deadline(
+                due.replace(tzinfo=SHANGHAI).timestamp(),
+                str(task.get("taskName") or "未命名任务"), str(self._cname(names, task)),
+                self._link(task),
+            ))
+        return items
+
     async def _check_deadlines(self, names, tasks, st):
         dl = st.get("deadlines") or {}
         now = datetime.now()

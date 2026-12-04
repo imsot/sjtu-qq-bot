@@ -1,4 +1,5 @@
-"""SQLite 存储：聊天历史 / 提醒（sqlite3 标准库，零依赖）"""
+"""SQLite 存储：聊天历史、提醒、校园截止清单和个人清单。"""
+import json
 import sqlite3
 import threading
 import time
@@ -10,12 +11,14 @@ class DB:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA foreign_keys = ON")
         self._lock = threading.Lock()
         self._init_tables()
 
     def _init_tables(self):
-        with self._lock:
+        with self._lock, self._conn:
             c = self._conn
+            c.execute("BEGIN IMMEDIATE")
             c.execute(
                 """CREATE TABLE IF NOT EXISTS chat_history(
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -33,7 +36,143 @@ class DB:
                     content TEXT NOT NULL,
                     owner TEXT NOT NULL)"""
             )
-            c.commit()
+            c.execute(
+                """CREATE TABLE IF NOT EXISTS deadline_snapshots(
+                    source TEXT PRIMARY KEY,
+                    updated_at REAL NOT NULL,
+                    partial INTEGER NOT NULL,
+                    items TEXT NOT NULL)"""
+            )
+            c.execute(
+                """CREATE TABLE IF NOT EXISTS notice_tags(
+                    owner INTEGER NOT NULL,
+                    key TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    PRIMARY KEY(owner, key))"""
+            )
+            c.execute(
+                """CREATE TABLE IF NOT EXISTS checklists(
+                    id INTEGER PRIMARY KEY,
+                    owner INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    deadline TEXT,
+                    note TEXT NOT NULL DEFAULT '')"""
+            )
+            columns = {row["name"] for row in c.execute("PRAGMA table_info(checklists)")}
+            if "deadline" not in columns:
+                c.execute("ALTER TABLE checklists ADD COLUMN deadline TEXT")
+            if "note" not in columns:
+                c.execute("ALTER TABLE checklists ADD COLUMN note TEXT NOT NULL DEFAULT ''")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_checklists_owner ON checklists(owner, id)")
+            c.execute(
+                """CREATE TABLE IF NOT EXISTS checklist_items(
+                    checklist_id INTEGER NOT NULL REFERENCES checklists(id),
+                    position INTEGER NOT NULL CHECK(position > 0),
+                    text TEXT NOT NULL,
+                    done INTEGER NOT NULL DEFAULT 0 CHECK(done IN (0, 1)),
+                    PRIMARY KEY(checklist_id, position))"""
+            )
+
+    def create_checklist(self, owner: int, title: str, items: list[str], *,
+                         deadline: str | None = None, note: str = "") -> int:
+        with self._lock, self._conn:
+            result = self._conn.execute(
+                "INSERT INTO checklists(owner, title, deadline, note) VALUES (?, ?, ?, ?)",
+                (owner, title, deadline, note),
+            )
+            checklist_id = result.lastrowid
+            self._conn.executemany(
+                "INSERT INTO checklist_items(checklist_id, position, text) VALUES (?, ?, ?)",
+                ((checklist_id, position, text) for position, text in enumerate(items, 1)),
+            )
+        return checklist_id
+
+    def list_checklists(self, owner: int, limit: int, offset: int) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT c.id, c.title, c.deadline, COUNT(i.position) AS total,
+                          COALESCE(SUM(i.done), 0) AS completed
+                   FROM checklists c
+                   LEFT JOIN checklist_items i ON i.checklist_id=c.id
+                   WHERE c.owner=?
+                   GROUP BY c.id
+                   ORDER BY c.id DESC
+                   LIMIT ? OFFSET ?""",
+                (owner, limit, offset),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_checklist(self, owner: int, checklist_id: int) -> dict | None:
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT c.title, c.deadline, c.note, i.position, i.text, i.done
+                   FROM checklists c
+                   LEFT JOIN checklist_items i ON i.checklist_id=c.id
+                   WHERE c.owner=? AND c.id=?
+                   ORDER BY i.position""",
+                (owner, checklist_id),
+            ).fetchall()
+        if not rows:
+            return None
+        return {
+            "title": rows[0]["title"],
+            "deadline": rows[0]["deadline"],
+            "note": rows[0]["note"],
+            "items": [dict(row) for row in rows if row["position"] is not None],
+        }
+
+    def set_checklist_item(self, owner: int, checklist_id: int, position: int, done: bool) -> bool:
+        with self._lock, self._conn:
+            result = self._conn.execute(
+                """UPDATE checklist_items SET done=?
+                   WHERE checklist_id=? AND position=? AND EXISTS (
+                       SELECT 1 FROM checklists c WHERE c.id=checklist_items.checklist_id AND c.owner=?
+                   )""",
+                (done, checklist_id, position, owner),
+            )
+        return bool(result.rowcount)
+
+    def notice_tags(self, owner: int) -> dict[str, str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT key, label FROM notice_tags WHERE owner=? ORDER BY rowid", (owner,)
+            ).fetchall()
+        return {row["key"]: row["label"] for row in rows}
+
+    def add_notice_tag(self, owner: int, key: str, label: str):
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO notice_tags(owner, key, label) VALUES (?, ?, ?)",
+                (owner, key, label),
+            )
+
+    def remove_notice_tag(self, owner: int, key: str) -> bool:
+        with self._lock, self._conn:
+            result = self._conn.execute(
+                "DELETE FROM notice_tags WHERE owner=? AND key=?", (owner, key)
+            )
+        return bool(result.rowcount)
+
+    def save_deadline_snapshot(self, source: str, items: list[dict], *, partial: bool):
+        payload = json.dumps(items, ensure_ascii=False)
+        with self._lock, self._conn:
+            self._conn.execute(
+                """INSERT INTO deadline_snapshots(source, updated_at, partial, items)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(source) DO UPDATE SET updated_at=excluded.updated_at,
+                       partial=excluded.partial, items=excluded.items""",
+                (source, time.time(), partial, payload),
+            )
+
+    def deadline_snapshots(self) -> dict:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT source, updated_at, partial, items FROM deadline_snapshots"
+            ).fetchall()
+        return {
+            row["source"]: (row["updated_at"], bool(row["partial"]), json.loads(row["items"]))
+            for row in rows
+        }
 
     # ---------- 聊天历史 ----------
     def recent(self, session: str, n: int) -> list[tuple[str, str]]:
