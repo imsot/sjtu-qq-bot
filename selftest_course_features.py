@@ -1,6 +1,7 @@
 """Exercise private calendar export and persistent course reminders without QQ or school access."""
 
 import asyncio
+from contextlib import ExitStack
 import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -38,10 +39,11 @@ async def main():
     now = datetime(2026, 12, 7, 9, 45, tzinfo=edu.SHANGHAI)
     client = SimpleNamespace(send_action=AsyncMock(), call_action=AsyncMock(return_value={"retcode": 0}),
                              send_private_confirmed=AsyncMock(side_effect=[False, True]))
-    with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
+    with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp, ExitStack() as connections:
         data = Path(temp)
         db_path = str(data / "bot.sqlite")
         db = DB(db_path)
+        connections.callback(db._conn.close)
         timetable = data / "sjtu_timetable.txt"
         course_name = "调休课长标题" * 10 + r";测试,实验\甲"
         row = f"2026-12-07 | 10:00 | 10:45 | {course_name} | 东上院;201\n"
@@ -75,6 +77,7 @@ async def main():
 
             db._conn.close()
             db = DB(db_path)
+            connections.callback(db._conn.close)
             plugin = await build_course_plugin(client, db)
             assert "已开启" in await say(plugin, client, "#课前提醒")
             await plugin._send_class_reminders(42, lessons, now=now)
@@ -87,7 +90,7 @@ async def main():
             assert "已发送" in await say(plugin, client, "#导出课表")
             call = client.call_action.await_args.args
             export_path = timetable.with_suffix(".ics")
-            assert call == ("upload_private_file", {"user_id": "42", "file": export_path.as_uri(), "name": "交大课表.ics"})
+            assert call == ("upload_private_file", {"user_id": "42", "file": export_path.resolve().as_uri(), "name": "交大课表.ics"})
             ics = export_path.read_bytes()
             lines = ics.split(b"\r\n")
             assert all(len(line) <= 75 for line in lines)
