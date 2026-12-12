@@ -34,3 +34,11 @@ venv/
 .idea/
 Thumbs.db
 desktop.ini
+.env.*
+!.env.example
+*.sqlite*
+*.db*
+*.ics
+*.bak*
+*.log.*
+backups/

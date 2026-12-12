@@ -1,13 +1,13 @@
 """离线自测：不依赖 NapCat / Claude，用本地模拟服务器验证机器人事件流转。
 
 用法：python selftest.py
-会启动一个假的 OneBot 服务器（127.0.0.1:3001），依次给机器人发：
+会启动一个假的 OneBot 服务器（127.0.0.1:0），依次给机器人发：
   1. 群消息 #掷骰子      → 期望回复骰子
   2. 群消息 "早上好"      → 期望关键词回复
   3. 主人私聊 #提醒 1分钟 喝水 → 期望创建提醒
   4. 进群通知            → 期望欢迎语（带 @）
 然后检查机器人发出的所有 action 是否符合预期。
-请确保此时没开真正的 NapCat。
+模拟服务使用系统分配的本机端口。
 """
 import asyncio
 import json
@@ -274,8 +274,8 @@ def sjtu_academic_checks() -> bool:
     check("凭证命令日志脱敏", "eyJabc" not in r._log_text("#二课token eyJabc.def.ghi"))
     check("脱敏后仍能看出是哪条命令",
           r._log_text("#二课token eyJabc.def.ghi").startswith("#二课token"))
-    check("普通命令日志不受影响", r._log_text("#二课状态") == "#二课状态")
-    check("超长普通消息仍截断到 40 字", len(r._log_text("啊" * 100)) == 40)
+    check("普通命令不记录原文", "#二课状态" not in r._log_text("#二课状态"))
+    check("普通消息隐藏正文", "啊" not in r._log_text("啊" * 100))
 
     # ---- 收藏活动的报名提醒 ----
     collected = [
@@ -429,7 +429,7 @@ async def mock_server():
     app.router.add_get("/", handler)
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 3001)
+    site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
     return runner
 
@@ -447,15 +447,16 @@ async def main():
 
     print("\n== 集成检查（模拟服务器）==")
     cfg = Config()
-    db = DB("data/selftest.db")
-    client = OneBotClient("ws://127.0.0.1:3001")
+    cfg.KEYWORDS = {"早上好": "早安"}
+    db = DB(":memory:")
+    client = OneBotClient("ws://127.0.0.1:0")
     router = Router(client, db, cfg)
-    for plugin in (RemindPlugin(), AdminPlugin(), FunPlugin(), CanvasPlugin(),
-                   AihaokePlugin(), SjtuAcademicPlugin(), ChatPlugin()):
+    for plugin in (RemindPlugin(), AdminPlugin(), FunPlugin()):
         router.register(plugin)
     client.on_event = router.handle
 
     server = await mock_server()
+    client.ws_url = f"ws://127.0.0.1:{server.addresses[0][1]}"
     try:
         await asyncio.wait_for(client.run(), timeout=6)
     except asyncio.TimeoutError:

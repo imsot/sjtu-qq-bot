@@ -471,17 +471,8 @@ class JwcPlugin(Plugin):
 
     # ---------- 推送 ----------
     async def _push(self, text) -> bool:
-        """私聊主人。带僵尸连接防护：send_json 对半开连接可能假成功。"""
         owner = self.cfg.OWNER_QQ
-        if not owner or not text:
-            return False
-        ok = await self.client.send_action(
-            "send_private_msg", {"user_id": int(owner), "message": text})
-        if not ok:
-            return False
-        # 2026-08-25 教训：发送后短暂让出事件循环，若连接已被心跳判死则本轮不算数
-        await asyncio.sleep(1)
-        return self.client.ws is not None
+        return bool(owner and text) and await self.client.send_private_confirmed(int(owner), text)
 
     async def _warn_bad_config(self, err):
         """配置写坏时告警（带冷却，免得每 15 分钟刷一条）。"""
@@ -668,6 +659,9 @@ class JwcPlugin(Plugin):
             return False
         if not self.router.is_owner(ev.user_id):
             return True      # 仅主人可用，别人的命令直接吞掉
+        if ev.message_type != "private":
+            await self.router.reply(ev, "请私聊机器人查询。")
+            return True
 
         if text.startswith("#教务检查"):
             await self.router.reply(ev, "⏳ 正在检查教务处网站…")

@@ -2,3 +2,5 @@ aiohttp>=3.11
 anthropic>=0.100
 openai>=1.40
 python-dotenv>=1.0
+qrcode>=7.4
+pywin32>=306; sys_platform == "win32"

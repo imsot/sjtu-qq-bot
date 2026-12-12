@@ -59,9 +59,7 @@ class Router:
     async def handle(self, ev):
         """事件总入口：按注册顺序交给插件，第一个处理的插件胜出"""
         if isinstance(ev, events.MessageEvent):
-            log.info("收到消息 type=%s user=%s group=%s text=%r",
-                     ev.message_type, ev.user_id, ev.group_id,
-                     self._log_text(events.text_of(ev.segments)))
+            log.info("收到事件 type=%s", ev.message_type)
             if ev.self_id and ev.user_id == ev.self_id:
                 return  # 不处理机器人自己发的消息
             for p in self.plugins:
@@ -84,7 +82,7 @@ class Router:
 
     # ---------- 工具 ----------
     def _log_text(self, text: str) -> str:
-        """日志里的消息正文：凭证类命令只留前缀，其余截断到 40 字符。"""
+        """仅返回经过脱敏的日志标签。"""
         command = text.lstrip()
         for p in self.plugins:
             for pre in getattr(p, "redact_prefixes", ()):
@@ -92,7 +90,7 @@ class Router:
                     return f"{pre} <正文已隐去>"
             if redaction := p.log_redaction(command):
                 return redaction
-        return text[:40]
+        return "<正文已隐去>"
 
     def is_owner(self, qq) -> bool:
         return bool(self.cfg.OWNER_QQ) and int(qq) == self.cfg.OWNER_QQ

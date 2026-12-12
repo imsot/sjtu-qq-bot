@@ -223,11 +223,7 @@ class SjtuNoticePlugin(Plugin):
                 break
             heading = f"📢 上海交大官网 · {len(group)} 条新公告"
             message = self.router.build_message("\n\n".join([heading, *group]))
-            ok = await self.client.send_action("send_private_msg", {"user_id": owner, "message": message})
-            if not ok:
-                break
-            await asyncio.sleep(1)
-            if self.client.ws is not ws or ws.closed:
+            if not await self.client.send_private_confirmed(owner, message):
                 break
             del pending[:len(group)]
             _write_state(state)
@@ -283,6 +279,9 @@ class SjtuNoticePlugin(Plugin):
         if command not in ("#官网状态", "#官网检查"):
             return False
         if not self.router.is_owner(ev.user_id):
+            return True
+        if ev.message_type != "private":
+            await self.router.reply(ev, "请私聊机器人查询。")
             return True
         if command == "#官网检查":
             if self.router.in_cooldown("sjtu_notice_check", 60):

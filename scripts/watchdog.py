@@ -12,6 +12,7 @@
 运行环境:Python 3 标准库,零依赖(协议探测用手写裸 WebSocket 客户端)。
 """
 
+import re
 import base64
 import hashlib
 import json
@@ -76,13 +77,13 @@ def _ps(args, timeout=60):
     因"不启动新实例"从此全部空转(实测挂了 12 小时)。改用文件+DEVNULL 后
     无任何句柄可继承,超时才能真正生效。
     """
-    tmp = os.path.join(os.environ.get("TEMP") or BOT_DIR, "_wd_ps_out.txt")
+    tmp = os.path.join(os.environ.get("TEMP") or BOT_DIR, f"_wd_ps_{os.getpid()}.txt")
     wrapped = "& { " + args + " } | Out-File -FilePath '" + tmp + "' -Encoding utf8"
     try:
         subprocess.run(["powershell", "-NoProfile", "-Command", wrapped],
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, timeout=timeout,
-                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True)
     except (OSError, subprocess.SubprocessError):
         return ""
     try:
@@ -100,88 +101,88 @@ def port_up(port):
         return False
 
 
-def napcat_running():
-    out = _ps("$c = Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | "
-              "Where-Object { $_.CommandLine -match 'napcat|index\\.js' }; "
-              "if ($c) { 'UP' } else { 'DOWN' }")
-    return "UP" in out
-
-
-def napcat_age():
-    """最老 NapCat node 进程的存活秒数;取不到返回 None。"""
-    out = _ps("$p = Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | "
-              "Where-Object { $_.CommandLine -match 'napcat|index\\.js' } | "
-              "Sort-Object CreationDate | Select-Object -First 1 -ExpandProperty CreationDate; "
-              "if ($p) { $p } else { '' }")
-    if not out:
+def _tracked(executable, script=None):
+    """Match exact executable and script. Fail closed on probe errors."""
+    if not executable:
+        return []
+    exe = os.path.abspath(executable).replace("'", "''")
+    if script:
+        arg = os.path.abspath(script)
+        pattern = r'^\s*(?:"[^"]+"|\S+)\s+(?:-[Bu]\s+)?"?' + re.escape(arg) + r'"?(?:\s|$)'
+    else:
+        pattern = r'^\s*(?:"[^"]+"|\S+)\s+"?(?:index\.js|[^"]*napcat\.mjs)"?(?:\s|$)'
+    pattern = pattern.replace("'", "''")
+    result = _ps(
+        "$ErrorActionPreference='Stop'; "
+        f"$items = @(Get-CimInstance Win32_Process -Filter \"Name='{os.path.basename(exe)}'\" | "
+        f"Where-Object {{ $_.ExecutablePath -eq '{exe}' -and $_.CommandLine -match '{pattern}' }}); "
+        "if (!$items.Count) { 'NONE' } else { foreach ($item in $items) { "
+        "$kind=if ($item.CommandLine -match 'napcat\\.mjs') {'napcat.mjs'} else {'entry'}; "
+        '"$($item.ProcessId)|$($item.ParentProcessId)|$($item.CreationDate.ToFileTime())|$kind" } }')
+    if result == "NONE":
+        return []
+    if not result:
         return None
     try:
-        # CIM 日期形如 20260826082253.123456+480,取前 14 位即可
-        t = datetime.strptime(out[:14], "%Y%m%d%H%M%S")
-        return max(0.0, time.time() - t.timestamp())
+        rows = []
+        for line in result.splitlines():
+            pid, parent, created, kind = line.split("|")
+            rows.append((int(pid), int(parent), int(created), kind))
+        return sorted(rows, key=lambda row: row[2])
     except ValueError:
         return None
 
 
-def napcat_pids():
-    """所有 NapCat 相关 node 进程的 PID 列表。"""
-    out = _ps("$c = Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | "
-              "Where-Object { $_.CommandLine -match 'napcat|index\\.js' } | "
-              "Select-Object -ExpandProperty ProcessId; "
-              "if ($c) { ($c -join ' ') } else { '' }")
-    return [p for p in out.split() if p.isdigit()]
+def bot_instances():
+    rows = _tracked(PYTHON, os.path.join(BOT_DIR, "main.py"))
+    return None if rows is None else [(p, stamp) for p, _, stamp, _ in rows]
+
+
+def napcat_procs():
+    return _tracked(NAPCAT_NODE)
+
+
+def napcat_state():
+    rows = napcat_procs()
+    return None if rows is None else bool(rows)
+
+
+def napcat_running():
+    return napcat_state() is not False
+
+
+def napcat_age():
+    rows = napcat_procs()
+    return max(0, time.time() + 11644473600 - rows[0][2] / 1e7) if rows else None
+
+
+def kill_pids(identities):
+    for pid, stamp in identities:
+        # Keep a handle open to the checked process. CIM timestamps have microsecond precision.
+        _ps(f"$p=Get-Process -Id {int(pid)} -ErrorAction Stop; "
+            f"if ($p.Handle -and [Math]::Abs($p.StartTime.ToFileTime()-{int(stamp)}) -lt 10) "
+            "{ $p.Kill() }")
 
 
 def kill_napcat():
-    """只杀 NapCat 相关的 node 进程(不动其他 node 程序)。"""
-    kill_pids(napcat_pids())
+    rows = napcat_procs()
+    if rows:
+        kill_pids([(pid, stamp) for pid, _, stamp, _ in rows])
 
 
-def kill_pids(pids):
-    """按 PID 列表强杀(只杀明确列出的进程)。"""
-    pids = [str(p) for p in pids if str(p).isdigit()]
-    if not pids:
-        return
-    args = ["taskkill", "/f"]
-    for p in pids:
-        args += ["/PID", p]
-    try:
-        subprocess.run(args, capture_output=True, timeout=30)
-    except (OSError, subprocess.SubprocessError):
-        pass
+def napcat_dup_cleanup():
+    rows = napcat_procs() or []
+    mains = [r for r in rows if r[3] == "napcat.mjs"]
+    if len(mains) < 2:
+        return 0
+    ids = {r[0] for r in mains[1:]}
+    ids.update(r[1] for r in mains[1:] if r[1] != mains[0][1])
+    targets = [(p, t) for p, _, t, _ in rows if p in ids]
+    kill_pids(targets)
+    return len(targets)
 
 
-def bot_instances():
-    """所有 main.py 进程 [(pid, 创建时间戳)],按启动时间升序。
 
-    探测失败返回 None —— 调用方必须把它当作"未知"并保守处理,绝不能据此
-    拉起新实例(2026-09-18 教训:探测超时曾被当作"bot 不在",看门狗每天
-    补拉一个,累积出 3 个实例同时在线,用户每条消息收到 3 份重复回复)。
-    """
-    # 匹配规则(两种写法都要认,否则会重复拉起):
-    #   ① 绝对路径 `<本仓库>/main.py` —— 推荐所有启动方式都走这个;
-    #   ② 相对路径 `python main.py`(工作目录正好在本仓库时)。
-    # 必须排除 `python main.py watch` 这类别的程序:它同样带 main.py,却不是你,
-    # 被误认后去重逻辑会去杀真 bot。
-    main_py = os.path.join(BOT_DIR, "main.py")
-    out = _ps("$c = Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
-              "Where-Object { $_.CommandLine -like '*" + main_py + "*' -or "
-              "($_.CommandLine -like '*main.py*' -and $_.CommandLine -notlike '*watch*') } | "
-              "ForEach-Object { \"$($_.ProcessId)|$($_.CreationDate.ToFileTime())\" }; "
-              "if ($c) { $c -join ',' } else { 'NONE' }")
-    if not out:
-        return None
-    if out.strip() == "NONE":
-        return []
-    res = []
-    for item in out.split(","):
-        pid_s, _, time_s = item.partition("|")
-        # ToFileTime():1601 起的 100ns 刻度,与系统区域设置无关,直接比大小
-        if not pid_s.strip().isdigit() or not time_s.strip().isdigit():
-            return None      # 格式不对 → 视为探测失败,保守处理
-        res.append((int(pid_s.strip()), int(time_s.strip())))
-    res.sort(key=lambda x: x[1])
-    return res
 
 
 def start_napcat():
@@ -192,7 +193,7 @@ def start_napcat():
     NapCat 窗口反复弹出的根因)。CREATE_NO_WINDOW 彻底不分配控制台。
     """
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    if not NAPCAT_DIR:
+    if not NAPCAT_DIR or napcat_state() is not False:
         return  # 未配置 napcat_dir,本看门狗不管 NapCat
     log_out = os.path.join(BOT_DIR, "napcat_out.log")
     log_err = os.path.join(BOT_DIR, "napcat_err.log")
@@ -209,18 +210,6 @@ def start_napcat():
             )
     except OSError:
         pass
-
-
-def hide_napcat_windows():
-    """把已存在的 NapCat/node 控制台窗口藏起来,不杀进程。"""
-    _ps(
-        "Add-Type -Name WdHide -Namespace Wd -MemberDefinition "
-        "'[DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr h,int n);' "
-        "-ErrorAction SilentlyContinue; "
-        "Get-Process node -ErrorAction SilentlyContinue | "
-        "Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } | "
-        "ForEach-Object { [void][Wd.WdHide]::ShowWindow($_.MainWindowHandle, 0) }"
-    )
 
 
 def start_bot():
@@ -413,21 +402,29 @@ def main():
     now = time.time()
     st = load_state()
     manage_napcat = bool(NAPCAT_DIR)
-    napcat = napcat_running() if manage_napcat else None
+    napcat = napcat_state() if manage_napcat else None
+    if manage_napcat and napcat is None:
+        print("[watchdog] NapCat 状态未知，跳过恢复")
+        return
     up = port_up(WS_PORT) if manage_napcat else None
+    if os.path.exists(os.path.join(BOT_DIR, "data", "maintenance.lock")):
+        return
     inst = bot_instances()
     actions = []
     proto = "-"
     dup = 0
     if inst is None:
-        bot = True          # 探测失败:保守当作在跑,绝不重复拉起
+        print("[watchdog] Bot 身份未知，跳过本次恢复")
+        return
     else:
         bot = len(inst) > 0
         if len(inst) > 1:
             # 去重:只留最新实例,清掉历史遗留(多实例会让每条消息重复回多次)
             dup = len(inst) - 1
-            kill_pids([p for p, _ in inst[:-1]])
+            kill_pids(inst[:-1])
 
+    if manage_napcat and napcat:
+        napcat_dup_cleanup()
     if not manage_napcat:
         # 0) 没配 napcat_dir:本看门狗只负责让 bot 活着,完全不碰 NapCat。
         if not bot and start_bot():
@@ -448,6 +445,7 @@ def main():
             # 重启能救"卡状态"(凭证仍有效,2026-08-25 上午),但超时仍没人扫码=凭证过期,
             # 重启纯属刷屏,必须停(2026-08-26 实测:凭证过期后重启 20+ 次毫无效果)。
             if in_episode < QR_RESTART_CAP and now - (st.get("down_since") or 0) > STUCK_RESTART:
+                kill_napcat()
                 start_napcat()
                 actions.append("扫码超时重启NapCat")
                 st["down_since"] = now
@@ -473,7 +471,6 @@ def main():
         #    get_status.online=false 能识别这种状态。
         st.pop("down_since", None)
         st.pop("qr_since", None)
-        hide_napcat_windows()
         data = ws_get_status()
         if data is None:
             proto = "?"     # 探测失败,视为未知,宁可不动作也不误杀
@@ -482,7 +479,7 @@ def main():
             proto = "ON" if online else "OFF"
             if not online:
                 age = napcat_age()
-                grace_ok = age is None or age > GHOST_GRACE
+                grace_ok = age is not None and age > GHOST_GRACE
                 cd_ok = now - (st.get("ghost_restart_at") or 0) > GHOST_RESTART_COOLDOWN
                 if grace_ok and cd_ok:
                     kill_napcat()

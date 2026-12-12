@@ -20,6 +20,9 @@ class FakeClient:
         self.sent = []
         self.accept = True
 
+    async def send_private_confirmed(self, owner, text):
+        return self.ws is not None and await self.send_action("send_private_msg", {"user_id": owner, "message": text})
+
     async def send_action(self, action, params):
         if not self.accept:
             return False
@@ -172,7 +175,7 @@ async def main(pages: list[Path], articles: list[Path]):
         pending = [notices["90001"], notices["90002"]]
         state = {"seen": list(notices), "pending": pending}
         with patch.object(plugin, "_notice_blocks", AsyncMock(return_value=["甲" * 2700, "乙" * 2700])), (
-            patch.object(client, "send_action", AsyncMock(side_effect=[True, False]))
+            patch.object(client, "send_private_confirmed", AsyncMock(side_effect=[True, False]))
         ):
             assert await plugin._push_pending(state) == 1
         assert sjtu_notice._read_state()["pending"] == [notices["90002"]]

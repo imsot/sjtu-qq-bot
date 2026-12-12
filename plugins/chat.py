@@ -3,6 +3,7 @@
 主人以及 SERIOUS_ALLOWED 白名单账号消息以 "serious " 开头时走独立通道，不混入陪聊人设。
 """
 import logging
+import asyncio
 import re
 
 from bot import events
@@ -24,6 +25,7 @@ class ChatPlugin(Plugin):
 
     def setup(self, router):
         super().setup(router)
+        self._capacity = asyncio.Semaphore(3)
         self._ai = None
         self._grok = None
         self._provider = self.cfg.LLM_PROVIDER
@@ -134,9 +136,10 @@ class ChatPlugin(Plugin):
         if self.router.in_cooldown(("grok", ev.user_id), self.cfg.CHAT_COOLDOWN):
             return True
         try:
-            reply = await self._ask_grok(prompt)
+            async with self._capacity:
+                reply = await asyncio.wait_for(self._ask_grok(prompt), timeout=60)
         except Exception as e:
-            log.warning("Grok 调用失败: %s", e)
+            log.warning("Grok 调用失败: %s", type(e).__name__)
             await self.router.reply(ev, f"Grok 调用失败：{e}")
             return True
         if not reply:
@@ -177,9 +180,10 @@ class ChatPlugin(Plugin):
             messages.append({"role": "user", "content": text})
 
         try:
-            reply = await self._ask(self.cfg.CHAT_PERSONA, messages)
+            async with self._capacity:
+                reply = await asyncio.wait_for(self._ask(self.cfg.CHAT_PERSONA, messages), timeout=60)
         except Exception as e:
-            log.warning("AI 调用失败: %s", e)
+            log.warning("AI 调用失败: %s", type(e).__name__)
             reply = "哎呀，我这边有点卡壳，等一会儿再叫我好不好呀～"
 
         if not reply:

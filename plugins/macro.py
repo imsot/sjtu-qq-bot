@@ -93,14 +93,7 @@ class MacroPlugin(Plugin):
                     {"type": "text", "data": {"text": summary}},
                     {"type": "file", "data": {"file": "file:///" + path.replace("\\", "/")}},
                 ]
-                sent_ok = await self.client.send_action(
-                    "send_private_msg", {"user_id": int(owner), "message": segments})
-                if not sent_ok:
-                    continue  # WS 未连接/发送异常，下轮重试，不写标记
-                # 防僵尸连接：send_json 对半开连接可能假成功，
-                # 让出一次事件循环，若连接已被心跳判死则本轮不算数。
-                await asyncio.sleep(1)
-                if self.client.ws is None:
+                if not await self.client.send_private_confirmed(int(owner), segments):
                     continue
                 with open(marker, "w", encoding="utf-8") as f:
                     f.write("sent")
@@ -121,7 +114,7 @@ class MacroPlugin(Plugin):
             return "📄 报告（详见附件）"
 
     async def _dispatch_alerts(self):
-        """推送新出现的 .md 提醒，推完无论成败都挪到 sent/（避免重复轰炸）。"""
+        """推送新出现的 .md 提醒，收到成功回执后挪到 sent/（避免重复轰炸）。"""
         owner = self.cfg.OWNER_QQ
         if not owner or not os.path.isdir(ALERT_DIR):
             return
@@ -136,10 +129,8 @@ class MacroPlugin(Plugin):
                     text = f.read().strip()
             except OSError:
                 continue
-            if text:
-                await self.client.send_action(
-                    "send_private_msg", {"user_id": int(owner), "message": text}
-                )
+            if text and not await self.client.send_private_confirmed(int(owner), text):
+                continue
             os.makedirs(SENT_DIR, exist_ok=True)
             shutil.move(path, os.path.join(SENT_DIR, name))
 

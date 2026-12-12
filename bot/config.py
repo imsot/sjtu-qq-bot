@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 from dotenv import load_dotenv
+from .secure import unseal
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
@@ -18,7 +19,7 @@ DEFAULT_PERSONA = (
 
 def _get(name: str, default: str = "") -> str:
     """取环境变量；未设置或为空时返回默认值"""
-    v = os.getenv(name)
+    v = unseal(os.getenv(name))
     return v if v is not None and v.strip() != "" else default
 
 
@@ -98,4 +99,5 @@ class Config:
         self.MACRO_DIR = _get("MACRO_DIR", "")
 
         # 数据
+        self.REMINDER_TTL = max(60, int(_get("REMINDER_TTL", "86400")))
         self.DB_PATH = _get("DB_PATH", "data/qq.db")

@@ -1,54 +1,44 @@
 """定时提醒：SQLite 持久化 + 后台轮询（仅主人可用）"""
 import asyncio
+import logging
 import re
 import time
 from datetime import datetime, timedelta
 
 from bot import events
 from bot.router import Plugin
+from plugins.agenda import agenda_briefing_time
+from plugins.checklist_language import _calendar_day, _clock_time
+from plugins.deadlines import SHANGHAI
 
 # 相对时间：'5分钟' / '2小时' / '3天后'
 REL_RE = re.compile(r"^(\d+)\s*(分钟|小时|天)(后)?")
-# 时刻：'明早8点' / '明早8点半' / '8点30' / '晚上9点'
-CLOCK_RE = re.compile(r"^(明天|明早|明晚|今天|今晚|早上|中午|下午|晚上)?\s*(\d{1,2})[点时](半|(\d{1,2})分?)?\s*")
-DAY_HINTS = ("明天", "明早", "明晚")
-PM_HINTS = ("晚上", "今晚", "下午")  # 这些提示词下的钟点按 24 小时制理解
 
 
 def parse_remind(text: str) -> tuple[float | None, str | None]:
-    """解析 '#提醒' 后面的内容，返回 (fire_at 时间戳, 提醒内容)；无法解析返回 (None, None)"""
-    now = datetime.now()
-
-    m = REL_RE.match(text)
-    if m:
-        n, unit = int(m.group(1)), m.group(2)
-        delta = {"分钟": timedelta(minutes=n), "小时": timedelta(hours=n), "天": timedelta(days=n)}[unit]
-        fire = now + delta
-        return fire.timestamp(), (text[m.end():].strip() or "到点啦")
-
-    m = CLOCK_RE.match(text)
-    if m:
-        day_hint, hour, half, minute = m.group(1), int(m.group(2)), m.group(3), m.group(4)
-        if half == "半":
-            minute = 30
-        minute = int(minute) if minute else 0
-        if day_hint in PM_HINTS:
-            if hour == 12:
-                hour = 0  # 晚上12点 = 午夜
-            elif hour < 12:
-                hour += 12  # 晚上9点 = 21点
-        fire = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        if day_hint in DAY_HINTS:
-            fire += timedelta(days=1)
-        elif fire <= now:
-            fire += timedelta(days=1)  # 今天这个点已过，顺延到明天
-        return fire.timestamp(), (text[m.end():].strip() or "到点啦")
-
-    return None, None
+    now = datetime.now(SHANGHAI)
+    try:
+        if m := REL_RE.match(text):
+            unit = {"分钟": 60, "小时": 3600, "天": 86400}[m[2]]
+            fire = now + timedelta(seconds=int(m[1]) * unit)
+            rest = text[m.end():]
+        else:
+            day, rest, part = _calendar_day(text, now) or (now.date(), text, "")
+            clock, rest, shift = _clock_time(rest.strip(), part)
+            if clock is None:
+                return None, None
+            fire = datetime.combine(day, clock, SHANGHAI) + timedelta(days=shift)
+            if fire <= now:
+                fire += timedelta(days=1)
+            if fire <= now:
+                return None, None
+        return fire.timestamp(), rest.strip() or "到点啦"
+    except (ValueError, OverflowError, OSError):
+        return None, None
 
 
 def fmt_time(ts: float) -> str:
-    return datetime.fromtimestamp(ts).strftime("%m-%d %H:%M")
+    return datetime.fromtimestamp(ts, SHANGHAI).strftime("%m-%d %H:%M")
 
 
 class RemindPlugin(Plugin):
@@ -71,7 +61,7 @@ class RemindPlugin(Plugin):
             except asyncio.CancelledError:
                 raise
             except Exception:
-                pass  # 单次轮询失败不致命，下轮重试
+                logging.exception("检查提醒失败")
             await asyncio.sleep(20)
 
     # ---------- 每日早安问候 ----------
@@ -94,13 +84,16 @@ class RemindPlugin(Plugin):
         owner = self.cfg.OWNER_QQ
         if not owner:
             return
-        # 给主人的问候（带"主人"称呼）
-        message = await self._build_greeting()
-        await self.client.send_action("send_private_msg", {"user_id": owner, "message": message})
+        has_agenda = agenda_briefing_time(self.db, owner) is not None
+        if not has_agenda:
+            message = await self._build_greeting()
+            await self.client.send_private_confirmed(owner, message)
         # 给其他指定用户的问候（通用版，不带称呼）
         for qq in self.cfg.MORNING_GREET_TARGETS:
+            if qq == owner and has_agenda:
+                continue
             message = await self._build_greeting(is_owner=False)
-            await self.client.send_action("send_private_msg", {"user_id": qq, "message": message})
+            await self.client.send_private_confirmed(qq, message)
 
     async def _build_greeting(self, is_owner: bool = True) -> str:
         """用 AI 按人设生成早安问候；AI 不可用时用默认文案"""
@@ -125,8 +118,13 @@ class RemindPlugin(Plugin):
     async def _fire_due(self):
         for r in self.db.due_reminders(time.time()):
             msg = f"⏰ 主人，到点了！\n{r['content']}"
-            await self.client.send_action("send_private_msg", {"user_id": int(r["owner"]), "message": msg})
-            self.db.delete_reminder(r["id"])
+            key = f"reminder:{r['id']}"
+            expires = r["fire_at"] + getattr(self.cfg, "REMINDER_TTL", 86400)
+            if not self.db.reminder_pending(r["id"]):
+                continue
+            confirmed = await self.client.deliver(int(r["owner"]), msg, key=key, source="提醒", expires=expires)
+            if confirmed or self.db.delivery_expired(key):
+                self.db.delete_reminder(r["id"])
 
     async def on_message(self, ev: events.MessageEvent) -> bool:
         text = events.text_of(ev.segments).strip()
@@ -135,6 +133,9 @@ class RemindPlugin(Plugin):
         if not self.router.is_owner(ev.user_id):
             return False
         cmd, _, arg = text.partition(" ")
+        if cmd in ("#提醒", "#我的提醒", "#取消提醒") and ev.message_type != "private":
+            await self.router.reply(ev, "请私聊机器人管理个人提醒。")
+            return True
         cmd = cmd.strip()
         arg = arg.strip()
 
@@ -169,6 +170,7 @@ class RemindPlugin(Plugin):
                 return True
             rid = int(arg)
             if any(r["id"] == rid for r in self.db.list_reminders(str(ev.user_id))):
+                self.db.cancel_delivery(f"reminder:{rid}")
                 self.db.delete_reminder(rid)
                 await self.router.reply(ev, f"已取消提醒 #{rid} ✅")
             else:

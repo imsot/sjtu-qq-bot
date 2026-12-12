@@ -2,7 +2,7 @@
 
 import asyncio
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -72,6 +72,29 @@ async def main():
     assert "缺少具体日期" in "\n".join(edu.schedule_lines(lessons, today=now.date()))
     assert "周五 第 3 节起" in "\n".join(edu.schedule_lines(lessons))
 
+    friday_evening = now.replace(hour=20)
+    monday = now + timedelta(days=3, hours=1)
+    monday_class = {
+        "schedule": {"start": int(monday.timestamp()), "finish": int((monday + timedelta(hours=1)).timestamp())},
+        "classroom": {"name": "东中院"},
+    }
+    upcoming = [
+        {"name": "数值分析", "classes": [{"schedule": {"start": int((monday + timedelta(hours=2)).timestamp())}}]},
+        {"name": "线性代数", "classes": [monday_class, monday_class]},
+        {"name": "离散数学", "classes": [monday_class]},
+        *lessons,
+    ]
+    result = "\n".join(edu.next_class_lines(upcoming, now=friday_evening))
+    assert "12-07 周一" in result and "10:00–11:00" in result and "东中院" in result
+    assert "距上课还有 2 天 14 小时" in result and "缺少具体日期" in result
+    assert result.count("线性代数") == 1 and "离散数学" in result
+    assert "数据结构" not in result and "数值分析" not in result
+    assert "下一节课（已知时间）" in result
+    assert "现在开始" in edu.next_class_lines(lessons, now=now)
+    assert "不到 1 分钟" in "\n".join(edu.next_class_lines(lessons, now=now - timedelta(seconds=30)))
+    assert "没有查到待上的课" in edu.next_class_lines([], now=now)[0]
+    assert "带具体开课时间" in edu.next_class_lines(lessons, now=friday_evening)[0]
+
     with tempfile.TemporaryDirectory() as folder, patch.object(
         sjtu_oauth, "TOKEN_PATH", Path(folder) / "token.json"
     ), patch.dict("os.environ", {"SJTU_LESSONS_ACCESS_TOKEN": ""}):
@@ -106,14 +129,48 @@ async def main():
         await router.handle(event)
         return client.text
 
-    with patch.object(edu, "fetch_plans", AsyncMock(return_value=[row])), (
-        patch.object(edu, "fetch_lessons", AsyncMock(return_value=lessons))
-    ):
+    with (tempfile.TemporaryDirectory() as folder,
+          patch.object(edu, "LOCAL_TIMETABLE_PATH", Path(folder) / "sjtu_timetable.txt"),
+          patch.object(edu, "fetch_plans", AsyncMock(return_value=[row])),
+          patch.object(edu, "fetch_lessons", AsyncMock(return_value=upcoming)) as fetch,
+          patch.object(edu, "datetime", wraps=datetime) as clock):
+        clock.now.return_value = friday_evening
         assert "计算机科学与技术" in await say("查一下2025级计算机的培养计划", 43)
         assert "数据结构" not in await say("#课表", 43)
         assert "请私聊" in await say("#课表", 42, group=100)
+        assert await say("#下一节课", 43) == ""
+        assert "请私聊" in await say("下一节在哪？", 42, group=100)
+        assert "用法" in await say("#下一节课 明天", 42)
+        fetch.assert_not_awaited()
         assert "数据结构" in await say("#课表", 42)
-    print("PASS: plan pagination, natural command, owner-only timetable, and token refresh")
+        assert "数据结构" in await say("#今日课表", 42)
+        assert "线性代数" in await say("#下一节课", 42)
+        assert "线性代数" in await say("下一节在哪？", 42)
+        fetch.reset_mock()
+        fetch.side_effect = edu.LessonsError("课表尚未授权")
+        assert "课表尚未授权" in await say("#下一节课", 42)
+        fetch.assert_awaited_once()
+        fetch.reset_mock()
+        edu.LOCAL_TIMETABLE_PATH.write_text(
+            "2026-12-04 | 09:00 | 10:00 | 已开课 | 东上院101\n"
+            "2026-12-07 | 10:00 | 11:40 | 数据库 | 东上院102\n"
+            "2026-12-08 | 12:00 | | 计算机网络 |\n",
+            encoding="utf-8-sig",
+        )
+        assert await say("#下一节课", 43) == ""
+        assert "请私聊" in await say("#下一节课", 42, group=100)
+        result = await say("下一节在哪？", 42)
+        assert "数据库" in result and "10:00–11:40" in result and "东上院102" in result
+        assert "来自本地课表" in result and "已开课" not in result
+        clock.now.return_value = monday + timedelta(minutes=1)
+        result = await say("#下一节课", 42)
+        assert "12:00" in result and "计算机网络" in result and "地点暂缺" in result
+        edu.LOCAL_TIMETABLE_PATH.write_text("2026-12-07 | 11:00 | 10:00 | 数据库 |", encoding="utf-8")
+        assert "第 1 行格式有误" in await say("#下一节课", 42)
+        edu.LOCAL_TIMETABLE_PATH.write_text("", encoding="utf-8")
+        assert "没有查到待上的课" in await say("#下一节课", 42)
+        fetch.assert_not_awaited()
+    print("PASS: plan pagination, token refresh, owner-only timetable, and local/online next class lookup")
 
 
 if __name__ == "__main__":

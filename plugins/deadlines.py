@@ -53,6 +53,39 @@ def _single_line(text, limit: int) -> str:
     return " ".join(str(text).split())[:limit]
 
 
+def collect_deadline_entries(
+    db, owner: str, lower: float, upper: float, now: datetime,
+) -> tuple[list[tuple[float, str, str, str, str]], list[str]]:
+    """汇总时间段内的校园截止事项和指定用户的个人提醒。"""
+    entries = []
+    statuses = []
+    snapshots = db.deadline_snapshots()
+    for source, label in SOURCES.items():
+        snapshot = snapshots.get(source)
+        if snapshot is None:
+            statuses.append(f"{label}：暂无同步数据")
+            continue
+        stamp, partial, items = snapshot
+        updated = datetime.fromtimestamp(stamp, SHANGHAI)
+        flags = []
+        if partial:
+            flags.append("部分课程未同步")
+        if now - updated >= STALE_AFTER:
+            flags.append("可能过期")
+        suffix = f"（{'、'.join(flags)}）" if flags else ""
+        statuses.append(f"{label}：{updated:%m-%d %H:%M}{suffix}")
+        entries.extend(
+            (item["due_at"], label, item["title"], item["context"], item["url"])
+            for item in items if lower <= item["due_at"] < upper
+        )
+    entries.extend(
+        (r["fire_at"], "个人提醒", r["content"], f"#{r['id']}", "")
+        for r in db.list_reminders(owner) if lower <= r["fire_at"] < upper
+    )
+    entries.sort()
+    return entries, statuses
+
+
 class DeadlinePlugin(Plugin):
     COMMANDS = (
         ("#截止", "[今天|明天|本周|未来7天] [页码]", True, "私聊查看统一截止清单"),
@@ -80,32 +113,7 @@ class DeadlinePlugin(Plugin):
 
     def _render(self, owner: str, period: str, page: int, now: datetime) -> str:
         lower, upper = _period_bounds(period, now)
-        entries = []
-        statuses = []
-        snapshots = self.db.deadline_snapshots()
-        for source, label in SOURCES.items():
-            snapshot = snapshots.get(source)
-            if snapshot is None:
-                statuses.append(f"{label}：暂无同步数据")
-                continue
-            stamp, partial, items = snapshot
-            updated = datetime.fromtimestamp(stamp, SHANGHAI)
-            flags = []
-            if partial:
-                flags.append("部分课程未同步")
-            if now - updated >= STALE_AFTER:
-                flags.append("可能过期")
-            suffix = f"（{'、'.join(flags)}）" if flags else ""
-            statuses.append(f"{label}：{updated:%m-%d %H:%M}{suffix}")
-            entries.extend(
-                (item["due_at"], label, item["title"], item["context"], item["url"])
-                for item in items if lower <= item["due_at"] < upper
-            )
-        entries.extend(
-            (r["fire_at"], "个人提醒", r["content"], f"#{r['id']}", "")
-            for r in self.db.list_reminders(owner) if lower <= r["fire_at"] < upper
-        )
-        entries.sort()
+        entries, statuses = collect_deadline_entries(self.db, owner, lower, upper, now)
         pages = max(1, (len(entries) + PAGE_SIZE - 1) // PAGE_SIZE)
         if page > pages:
             return f"{period}的清单共 {pages} 页。{USAGE}"

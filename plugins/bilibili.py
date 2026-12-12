@@ -9,6 +9,7 @@
 """
 import asyncio
 import json
+from bot.secure import atomic_json, transform, unseal
 import logging
 import os
 import time
@@ -46,17 +47,14 @@ HEADERS = {
 def _load_json(path, default):
     try:
         with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+            return transform(data, unseal) if path == CONFIG_PATH else data
     except (OSError, ValueError):
         return default
 
 
 def _save_json(path, data):
-    try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
-    except OSError:
-        pass
+    atomic_json(path, data)
 
 
 def _fmt_time(ts) -> str:
@@ -171,9 +169,7 @@ class BilibiliPlugin(Plugin):
 
             # 一次一条消息:超出 MAX_PUSH_ITEMS 的部分留在队列里,下次补发
             batch, rest = pending[:MAX_PUSH_ITEMS], pending[MAX_PUSH_ITEMS:]
-            ok = await self.client.send_action(
-                "send_private_msg",
-                {"user_id": int(owner), "message": self._render_batch(batch)})
+            ok = await self.client.send_private_confirmed(int(owner), self._render_batch(batch))
             if not ok:
                 # 推送失败,全部保留(含本批),下次重试
                 _save_json(STATE_PATH, self._save_state(st, seen_list, pending))
@@ -274,8 +270,7 @@ class BilibiliPlugin(Plugin):
             return
         text = (f"⚠️ B站更新提醒不可用:登录凭证已失效(code={code})。\n"
                 f"请更新 plugins/bilibili.json 里的 sessdata 后重启机器人。")
-        await self.client.send_action(
-            "send_private_msg", {"user_id": int(owner), "message": text})
+        await self.client.send_private_confirmed(int(owner), text)
 
     @staticmethod
     def _render_batch(batch) -> str:
@@ -291,6 +286,9 @@ class BilibiliPlugin(Plugin):
             return False
         if not self.router.is_owner(ev.user_id):
             return True  # 仅主人可用,吞掉命令
+        if ev.message_type != "private":
+            await self.router.reply(ev, "请私聊机器人查询。")
+            return True
         if text.startswith("#B站检查"):
             await self.router.reply(ev, "⏳ 正在检查B站更新…")
             result = await self.check_once()

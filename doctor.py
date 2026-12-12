@@ -18,6 +18,7 @@
 """
 import importlib.util
 import json
+from bot.secure import transform, unseal
 import platform
 import socket
 import sqlite3
@@ -160,7 +161,7 @@ def parse_env(path: Path) -> dict:
         if not line or line.startswith("#") or "=" not in line:
             continue
         k, _, v = line.partition("=")
-        out[k.strip()] = v.strip()
+        out[k.strip()] = unseal(v.strip())
     return out
 
 
@@ -196,7 +197,7 @@ def check_dotenv(rep: Report):
     if provider == "deepseek":
         key = env.get("DEEPSEEK_API_KEY", "")
         if key and key.startswith("sk-") and "填你的" not in key:
-            rep.ok("DEEPSEEK_API_KEY 已填", f"({key[:7]}…)")
+            rep.ok("DEEPSEEK_API_KEY 已填")
         else:
             rep.bad("DEEPSEEK_API_KEY 没填", "陪聊功能不可用")
             rep.note("去 https://platform.deepseek.com 申请")
@@ -228,7 +229,7 @@ def check_plugin_configs(rep: Report, env: dict):
             rep.lines.append(f"  ·  {label}：未配置（功能停用）")
             continue
         try:
-            cfg = json.loads(path.read_text(encoding="utf-8"))
+            cfg = transform(json.loads(path.read_text(encoding="utf-8")), unseal)
         except (OSError, json.JSONDecodeError) as e:
             # 这条最要命：文件存在但解析失败，插件可能静默退回默认值 → 少监控还看不出来
             rep.bad(f"{label} 的 {fname} 解析失败", str(e)[:60])
@@ -514,8 +515,7 @@ def check_logs(rep: Report):
         tbs = [l for l in tail if "Traceback" in l or "ERROR" in l or "出错" in l]
         if tbs:
             rep.warn(f"最近 300 行日志里有 {len(tbs)} 条异常记录")
-            for l in tbs[-3:]:
-                rep.note(l[:90])
+            rep.note("为保护隐私，请在本机查看异常详情。")
         else:
             rep.ok(f"最近 300 行日志没有异常（文件共 {len(lines)} 行）")
 
@@ -561,6 +561,14 @@ def main() -> int:
         check_processes(rep, env, enabled)
     check_plugin_states(rep)
     check_logs(rep)
+    rep.section("日程与投递")
+    if not (REPO / "data/sjtu_timetable.txt").exists():
+        rep.note("未检测到本地课表，可选在线授权或重新同步。")
+    for module in ("aihaoke", "sjtu_academic"):
+        if not (REPO / "plugins" / (module+"_sync.user.js")).exists():
+            rep.bad(f"{module} 同步脚本缺失")
+    if (REPO / "data/.dpapi").exists() and not importlib.util.find_spec("win32crypt"):
+        rep.bad("加密配置依赖 pywin32")
 
     return rep.render()
 

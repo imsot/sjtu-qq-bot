@@ -1,6 +1,7 @@
 """本机保存和续期仅供 QQ Bot 所有者使用的交大课表授权。"""
 
 import json
+from .secure import unseal, protected, transform
 import os
 import time
 from pathlib import Path
@@ -17,7 +18,7 @@ class LessonsError(Exception):
 
 
 def client_credentials() -> tuple[str, str]:
-    return os.getenv("SJTU_OAUTH_CLIENT_ID", "").strip(), os.getenv("SJTU_OAUTH_CLIENT_SECRET", "").strip()
+    return os.getenv("SJTU_OAUTH_CLIENT_ID", "").strip(), unseal(os.getenv("SJTU_OAUTH_CLIENT_SECRET", "")).strip()
 
 
 def save_token(owner: int, client_id: str, payload: dict, old_refresh: str = "") -> str:
@@ -39,7 +40,7 @@ def save_token(owner: int, client_id: str, payload: dict, old_refresh: str = "")
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=TOKEN_PATH.parent,
                                 delete=False) as f:
             temp = Path(f.name)
-            json.dump(record, f)
+            json.dump(protected(record), f)
         temp.replace(TOKEN_PATH)
     finally:
         if temp is not None:
@@ -61,7 +62,7 @@ async def request_token(session, credentials: tuple[str, str], **params) -> dict
 
 async def access_token(session, owner: int, *, refresh: bool = False) -> str:
     # 已通过正式应用取得的用户令牌也可以在本机配置。
-    external = os.getenv("SJTU_LESSONS_ACCESS_TOKEN", "").strip()
+    external = unseal(os.getenv("SJTU_LESSONS_ACCESS_TOKEN", "")).strip()
     if external:
         if refresh:
             raise LessonsError("已配置的课表令牌未通过授权，请更新本机令牌。")
@@ -73,6 +74,7 @@ async def access_token(session, owner: int, *, refresh: bool = False) -> str:
         raise LessonsError("课表尚未授权。请在运行机器人的电脑上配置交大 OAuth 并运行 authorize_sjtu.py。") from None
     if not isinstance(saved, dict) or saved.get("owner") != owner or saved.get("client_id") != creds[0]:
         raise LessonsError("本机课表授权与当前应用或 QQ 所有者不一致，请重新授权。")
+    saved = transform(saved, unseal)
     expires = saved.get("expires_at") or 0
     if not refresh and saved.get("access_token") and (not expires or expires > time.time() + 30):
         return saved["access_token"]

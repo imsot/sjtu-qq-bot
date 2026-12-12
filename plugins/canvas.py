@@ -8,6 +8,7 @@
 流程：每 POLL_INTERVAL 秒串行拉取一次 → 与 .canvas_state.json 去重比对
 → 首次运行发一份待办汇总(不逐条刷屏) → 之后只推增量。
 另有独立的时间驱动截止提醒：提前 24h / 提前 2h / 每晚汇总明日截止。
+已完成的作业停止提醒；未完成作业改期时推送一次，并按新日期计算后续提醒。
 
 主人命令：#Canvas状态 查看运行情况；#Canvas检查 立即轮询一次。
 
@@ -21,8 +22,10 @@
 """
 import asyncio
 import json
+from bot.secure import atomic_json, transform, unseal
 import logging
 import os
+import tempfile
 import time
 from datetime import datetime, timedelta
 
@@ -48,6 +51,8 @@ MAX_COURSES = 60               # 课程数上限,防异常账号拖垮轮询
 RATE_FLOOR = 100               # 限流余量低于此值则本轮降频
 SLEEP_BETWEEN_MSGS = 2         # 条与条之间的间隔,防风控
 DAILY_SUMMARY_HOUR = 22        # 每晚汇总明日截止的时间点
+DEADLINE_STAGES = (("w24", 24 * 3600, "24 小时"), ("w2", 2 * 3600, "2 小时"))
+DEADLINE_RETENTION = 45 * 86400  # 保留暂未拉到的作业记录，避免丢失改期基线
 
 HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -68,17 +73,29 @@ DEFAULT_WATCH = {
 def _load_json(path, default):
     try:
         with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+            return transform(data, unseal) if path == CONFIG_PATH else data
     except (OSError, ValueError):
         return default
 
 
 def _save_json(path, data):
+    temporary_path = None
     try:
-        with open(path, "w", encoding="utf-8") as f:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False,
+                                         dir=os.path.dirname(os.path.abspath(path))) as f:
+            temporary_path = f.name
             json.dump(data, f, ensure_ascii=False)
-    except OSError:
-        pass
+        os.replace(temporary_path, path)
+        temporary_path = None
+    except OSError as exc:
+        log.warning("Canvas 状态保存失败: %s", exc)
+    finally:
+        if temporary_path is not None:
+            try:
+                os.unlink(temporary_path)
+            except OSError:
+                pass
 
 
 def _parse_iso(s):
@@ -93,6 +110,16 @@ def _parse_iso(s):
 
 def _fmt_dt(dt) -> str:
     return dt.strftime("%m-%d %H:%M") if dt else "未定"
+
+
+def _needs_submission(assignment) -> bool:
+    submission = assignment.get("submission") or {}
+    if submission.get("excused"):
+        return False
+    if submission.get("redo_request"):
+        return True
+    return (not submission.get("submitted_at")
+            and submission.get("workflow_state") not in ("submitted", "graded", "pending_review"))
 
 
 def _remain(dt) -> str:
@@ -260,20 +287,25 @@ class CanvasPlugin(Plugin):
             for a in assigns:
                 seen.add(f"asg:{a.get('id')}")
             for m in items:
-                seen.add(f"mod:{m.get('id')}")
+                for child in m.get("items") or []:
+                    if isinstance(child, dict) and child.get("type") != "SubHeader":
+                        seen.add(f"mod:{child.get('id')}")
             for f in files:
                 seen.add(f"file:{f.get('id')}")
             self._seed_grades(assigns, seen)
             st["seeded"] = True
+            await self._check_deadlines(names, assigns, st, seen, seed=True)
             _save_json(STATE_PATH, self._cap_seen(st, seen))
             log.info("首次运行完成,已记录基线:公告 %d/作业 %d/模块 %d/文件 %d",
                      len(anns), len(assigns), len(items), len(files))
             return (f"首次运行完成,已发汇总。基线:公告 {len(anns)}、"
                     f"作业 {len(assigns)}、模块 {len(items)}、文件 {len(files)}")
 
+        previously_seen = seen.copy()
         sent = await self._push_fresh(names, anns, assigns, items, files, seen,
                                       watch["grades"])
-        await self._check_deadlines(names, assigns, st, seen)
+        sent += await self._check_deadlines(names, assigns, st, seen,
+                                            previously_seen=previously_seen)
         await self._maybe_daily_summary(names, assigns, st)
 
         _save_json(STATE_PATH, self._cap_seen(st, seen))
@@ -329,9 +361,7 @@ class CanvasPlugin(Plugin):
         now = datetime.now().astimezone()
         for assignment in assigns:
             due = _parse_iso(assignment.get("due_at"))
-            submission = assignment.get("submission") or {}
-            if (due is None or due < now or submission.get("excused")
-                    or submission.get("workflow_state") in ("submitted", "graded")):
+            if due is None or due < now or not _needs_submission(assignment):
                 continue
             items.append(Deadline(
                 due.timestamp(), str(assignment.get("name") or "未命名作业"),
@@ -339,44 +369,67 @@ class CanvasPlugin(Plugin):
             ))
         return items
 
-    async def _check_deadlines(self, names, assigns, st, seen):
-        dl = st.get("deadlines") or {}
+    async def _check_deadlines(self, names, assigns, st, seen, *, seed=False,
+                               previously_seen=None):
+        records = st.setdefault("deadlines", {})
+        if previously_seen is None:
+            previously_seen = seen
         now = datetime.now().astimezone()
-        changed = False
-
-        for a in assigns:
-            due = _parse_iso(a.get("due_at"))
-            if due is None:
+        checked_at = now.timestamp()
+        sent = 0
+        for assignment in assigns:
+            aid, cid = assignment.get("id"), assignment.get("_course")
+            if aid is None or cid is None or "due_at" not in assignment:
                 continue
-            aid, cid = a.get("id"), a.get("_course")
-            key = f"{cid}_{aid}"
-            rec = dl.get(key) or {}
-            remain = (due - now).total_seconds()
+            raw_due = assignment["due_at"]
+            due = _parse_iso(raw_due)
+            if raw_due is not None and due is None:
+                continue  # 只有 Canvas 明确返回 null 才表示取消截止时间
 
-            if remain < 0:
-                if key in dl:  # 已截止,清掉记录避免无限增长
-                    dl.pop(key, None)
-                    changed = True
+            record = records.setdefault(f"{cid}_{aid}", {})
+            record["last_seen"] = checked_at
+            old_due = _parse_iso(record.get("due"))
+            changed = "due" in record and old_due != due
+            pending = _needs_submission(assignment)
+            remain = (due - now).total_seconds() if due else -1
+            stages = [(key, label) for key, seconds, label in DEADLINE_STAGES
+                      if 0 <= remain <= seconds]
+
+            notify_change = changed and pending and not seed and f"asg:{aid}" in previously_seen
+            if notify_change:
+                text = self._render_deadline_change(assignment, names, old_due, due)
+                if not await self._push(text):
+                    continue  # 下轮从上次成功通知的截止时间继续比较
+
+            if changed:
+                for key, _, _ in DEADLINE_STAGES:
+                    record.pop(key, None)
+            record["due"] = due.isoformat() if due else None
+
+            if notify_change:
+                # 改期消息已写明剩余时间，当前已进入的提醒窗口无需重复发。
+                record.update({key: True for key, _ in stages})
+                sent += 1
+                _save_json(STATE_PATH, self._cap_seen(st, seen))
+                await asyncio.sleep(SLEEP_BETWEEN_MSGS)
+
+            if seed or not pending:
                 continue
+            for key, label in stages:
+                if record.get(key):
+                    continue
+                if not await self._push(self._render_deadline(assignment, names, due, label)):
+                    break
+                record[key] = True
+                sent += 1
+                _save_json(STATE_PATH, self._cap_seen(st, seen))
+                await asyncio.sleep(SLEEP_BETWEEN_MSGS)
 
-            # 提前 24 小时
-            if remain <= 24 * 3600 and not rec.get("w24"):
-                if await self._push(self._render_deadline(a, names, due, "24 小时")):
-                    rec["w24"] = True
-                    changed = True
-                    await asyncio.sleep(SLEEP_BETWEEN_MSGS)
-            # 提前 2 小时
-            if remain <= 2 * 3600 and not rec.get("w2"):
-                if await self._push(self._render_deadline(a, names, due, "2 小时")):
-                    rec["w2"] = True
-                    changed = True
-                    await asyncio.sleep(SLEEP_BETWEEN_MSGS)
-
-            if rec:
-                rec["due"] = a.get("due_at")
-                dl[key] = rec
-        if changed:
-            st["deadlines"] = dl
+        for key, record in list(records.items()):
+            last_seen = record.setdefault("last_seen", checked_at)
+            if checked_at - last_seen > DEADLINE_RETENTION:
+                del records[key]
+        return sent
 
     async def _maybe_daily_summary(self, names, assigns, st):
         """每晚汇总明天截止的作业,比逐条提醒更不吵。"""
@@ -388,7 +441,7 @@ class CanvasPlugin(Plugin):
         due_tomorrow = []
         for a in assigns:
             due = _parse_iso(a.get("due_at"))
-            if due and due.date() == tomorrow:
+            if due and due.date() == tomorrow and _needs_submission(a):
                 due_tomorrow.append((due, a))
         if not due_tomorrow:
             st["last_daily"] = today
@@ -494,19 +547,11 @@ class CanvasPlugin(Plugin):
 
     # ---------- 推送 ----------
     async def _push(self, text) -> bool:
-        """私聊主人。带僵尸连接防护:send_json 对半开连接可能假成功。"""
+        """私聊主人，等 NapCat 确认发送结果。"""
         owner = self.cfg.OWNER_QQ
         if not owner or not text:
             return False
-        ok = await self.client.send_action(
-            "send_private_msg", {"user_id": int(owner), "message": text})
-        if not ok:
-            return False
-        # 2026-08-25 教训:发送后短暂让出事件循环,若连接已被心跳判死则本轮不算数
-        await asyncio.sleep(1)
-        if self.client.ws is None:
-            return False
-        return True
+        return await self.client.send_private_confirmed(int(owner), text)
 
     # ---------- 渲染 ----------
     @staticmethod
@@ -557,6 +602,17 @@ class CanvasPlugin(Plugin):
             f"链接:{a.get('html_url') or ''}",
         ])
 
+    def _render_deadline_change(self, assignment, names, old_due, due) -> str:
+        lines = [
+            f"📅 Canvas 作业截止时间变更 · {self._cname(names, assignment)}",
+            f"作业:{assignment.get('name') or '未命名'}",
+            f"原截止:{_fmt_dt(old_due)}",
+            f"新截止:{_fmt_dt(due)}（{_remain(due)}）" if due else "新截止:已取消",
+        ]
+        if assignment.get("html_url"):
+            lines.append(f"链接:{assignment['html_url']}")
+        return "\n".join(lines)
+
     @staticmethod
     def _grade_key(a):
         sub = a.get("submission") or {}
@@ -598,8 +654,7 @@ class CanvasPlugin(Plugin):
 
         todo = []
         for a in assigns:
-            sub = a.get("submission") or {}
-            if sub.get("workflow_state") in ("submitted", "graded"):
+            if not _needs_submission(a):
                 continue
             due = _parse_iso(a.get("due_at"))
             if due and now <= due <= horizon:
@@ -652,6 +707,9 @@ class CanvasPlugin(Plugin):
             return False
         if not self.router.is_owner(ev.user_id):
             return True  # 仅主人可用,吞掉命令
+        if ev.message_type != "private":
+            await self.router.reply(ev, "请私聊机器人查询。")
+            return True
         if text.startswith("#Canvas检查") or text.startswith("#canvas检查"):
             await self.router.reply(ev, "⏳ 正在检查 Canvas…")
             result = await self.check_once()

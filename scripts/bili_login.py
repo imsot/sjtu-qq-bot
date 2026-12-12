@@ -18,6 +18,9 @@ import zlib
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)  # 仓库根目录（本脚本放在 scripts/ 下）
 CONFIG = os.path.join(REPO, "plugins", "bilibili.json")
+sys.path.insert(0, REPO)
+from bot.secure import atomic_json
+
 GEN_URL = "https://passport.bilibili.com/x/passport-login/web/qrcode/generate"
 POLL_URL = "https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key={}"
 FEED_URL = "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/all?page=1&timezone_bias=0"
@@ -43,22 +46,7 @@ def _png_chunk(typ, data):
 
 
 def fetch_qr_image(login_url):
-    """优先从在线 QR 服务直接取现成 PNG 图片(免装组件);失败则本地渲染兜底。返回文件路径。"""
-    api = ("https://api.qrserver.com/v1/create-qr-code/?size=360x360&margin=16&data="
-           + urllib.parse.quote(login_url, safe=""))
-    try:
-        req = urllib.request.Request(api, headers={"User-Agent": HEADERS["User-Agent"]})
-        with urllib.request.urlopen(req, timeout=10) as r:
-            data = r.read()
-        if data[:4] == b"\x89PNG" and len(data) > 500:
-            tmp = os.environ.get("TEMP", HERE)
-            path = os.path.join(tmp, f"bili_login_qr_{int(time.time())}.png")
-            with open(path, "wb") as f:
-                f.write(data)
-            return path
-    except Exception:
-        pass
-    return make_qr_png(login_url)  # 在线失败 → 本地渲染(需 qrcode 组件)
+    return make_qr_png(login_url)
 
 
 def make_qr_png(login_url):
@@ -208,7 +196,6 @@ def main():
             if not cands:
                 print("❌ 登录成功但未能提取 SESSDATA")
                 print("   调试信息: data 字段 =", sorted(d.keys()))
-                print("   url 前80字符 =", (d.get("url") or "")[:80])
                 print("   请把以上调试信息提交到项目 Issues")
                 sys.exit(1)
             chosen = None
@@ -228,8 +215,7 @@ def main():
             except Exception:
                 cfg = {}
             cfg["sessdata"] = chosen
-            with open(CONFIG, "w", encoding="utf-8") as f:
-                json.dump(cfg, f, ensure_ascii=False, indent=2)
+            atomic_json(CONFIG, cfg)
             print("🎉 已写入 plugins/bilibili.json。重启机器人后生效:")
             print("   任务管理器结束 python main.py,看门狗1分钟内会自动拉起;")
             print("   或手动重启 python main.py。")

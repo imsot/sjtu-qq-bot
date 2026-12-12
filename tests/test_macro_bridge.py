@@ -29,6 +29,9 @@ class FakeClient:
         self.sent = []
         self.ws = object()          # 非 None → 通过"防僵尸连接"检查
 
+    async def send_private_confirmed(self, owner, text):
+        return self.ws is not None and await self.send_action("send_private_msg", {"user_id": owner, "message": text})
+
     async def send_action(self, action, params):
         self.sent.append((action, params))
         return True

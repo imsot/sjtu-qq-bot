@@ -6,7 +6,10 @@ import time
 from pathlib import Path
 
 
-class DB:
+from .delivery import DeliveryStore
+
+
+class DB(DeliveryStore):
     def __init__(self, path: str):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(path, check_same_thread=False)
@@ -19,6 +22,11 @@ class DB:
         with self._lock, self._conn:
             c = self._conn
             c.execute("BEGIN IMMEDIATE")
+            self.init_deliveries()
+            c.execute("""CREATE TABLE IF NOT EXISTS campus_tasks(
+                source TEXT, position INTEGER, due_at REAL, title TEXT, context TEXT, url TEXT,
+                PRIMARY KEY(source,position))""")
+            c.execute("CREATE INDEX IF NOT EXISTS task_due ON campus_tasks(due_at)")
             c.execute(
                 """CREATE TABLE IF NOT EXISTS chat_history(
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -72,6 +80,38 @@ class DB:
                     done INTEGER NOT NULL DEFAULT 0 CHECK(done IN (0, 1)),
                     PRIMARY KEY(checklist_id, position))"""
             )
+            c.execute(
+                """CREATE TABLE IF NOT EXISTS feature_settings(
+                    scope TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    PRIMARY KEY(scope, name))"""
+            )
+
+            for row in c.execute("SELECT source,items FROM deadline_snapshots"):
+                self._replace_tasks(row["source"], json.loads(row["items"]))
+
+    def _replace_tasks(self, source, items):
+        self._conn.execute("DELETE FROM campus_tasks WHERE source=?", (source,))
+        self._conn.executemany("INSERT INTO campus_tasks VALUES (?,?,?,?,?,?)", [
+            (source, i, task["due_at"], task["title"], task.get("context",""), task.get("url",""))
+            for i, task in enumerate(items)
+        ])
+
+    def feature_value(self, scope: str, name: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM feature_settings WHERE scope=? AND name=?", (scope, name),
+            ).fetchone()
+        return row["value"] if row is not None else None
+
+    def set_feature_value(self, scope: str, name: str, value: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """INSERT INTO feature_settings(scope, name, value) VALUES (?, ?, ?)
+                   ON CONFLICT(scope, name) DO UPDATE SET value=excluded.value""",
+                (scope, name, value),
+            )
 
     def create_checklist(self, owner: int, title: str, items: list[str], *,
                          deadline: str | None = None, note: str = "") -> int:
@@ -99,6 +139,22 @@ class DB:
                    ORDER BY c.id DESC
                    LIMIT ? OFFSET ?""",
                 (owner, limit, offset),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_pending_checklists(self, owner: int, limit: int) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT c.id, c.title, c.deadline, COUNT(i.position) AS total,
+                          SUM(i.done) AS completed
+                   FROM checklists c
+                   JOIN checklist_items i ON i.checklist_id=c.id
+                   WHERE c.owner=?
+                   GROUP BY c.id
+                   HAVING SUM(i.done) < COUNT(i.position)
+                   ORDER BY c.deadline IS NULL, c.deadline, c.id DESC
+                   LIMIT ?""",
+                (owner, limit),
             ).fetchall()
         return [dict(row) for row in rows]
 
@@ -156,6 +212,7 @@ class DB:
     def save_deadline_snapshot(self, source: str, items: list[dict], *, partial: bool):
         payload = json.dumps(items, ensure_ascii=False)
         with self._lock, self._conn:
+            self._replace_tasks(source, items)
             self._conn.execute(
                 """INSERT INTO deadline_snapshots(source, updated_at, partial, items)
                    VALUES (?, ?, ?, ?)
@@ -166,13 +223,12 @@ class DB:
 
     def deadline_snapshots(self) -> dict:
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT source, updated_at, partial, items FROM deadline_snapshots"
-            ).fetchall()
-        return {
-            row["source"]: (row["updated_at"], bool(row["partial"]), json.loads(row["items"]))
-            for row in rows
-        }
+            sources = {r["source"]: (r["updated_at"], bool(r["partial"]), [])
+                       for r in self._conn.execute("SELECT source, updated_at, partial FROM deadline_snapshots")}
+            for row in self._conn.execute("SELECT * FROM campus_tasks ORDER BY source,position"):
+                if row["source"] in sources:
+                    sources[row["source"]][2].append({k: row[k] for k in ("due_at","title","context","url")})
+            return sources
 
     # ---------- 聊天历史 ----------
     def recent(self, session: str, n: int) -> list[tuple[str, str]]:
@@ -226,6 +282,10 @@ class DB:
                 "SELECT * FROM reminders WHERE owner=? ORDER BY fire_at", (owner,)
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def reminder_pending(self, rid):
+        with self._lock:
+            return bool(self._conn.execute("SELECT 1 FROM reminders WHERE id=?", (rid,)).fetchone())
 
     def delete_reminder(self, rid: int):
         with self._lock:
